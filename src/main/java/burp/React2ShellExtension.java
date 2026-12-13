@@ -7,11 +7,13 @@ import burp.ui.React2ShellTab;
 
 import javax.swing.*;
 import java.awt.*;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -30,11 +32,20 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
     private React2ShellScanner scanner;
     private React2ShellTab tab;
 
+    private static final long ACTIVE_SCAN_DEDUP_TTL_MS = 60_000L;
+
     /**
      * Tracks raw threads spawned by {@link #createMenuItems} so they can be
      * interrupted in {@link #extensionUnloaded()}.
      */
     private final CopyOnWriteArrayList<Thread> contextMenuThreads = new CopyOnWriteArrayList<>();
+
+    /**
+     * Deduplicates {@link #doActiveScan} across multiple insertion points of the
+     * same HTTP request so the extension sends one probe per request instead of
+     * repeating the identical probe for every parameter/header insertion point.
+     */
+    private final ConcurrentHashMap<String, ActiveScanEntry> activeScanCache = new ConcurrentHashMap<>();
 
     // -----------------------------------------------------------------------
     // IBurpExtender
@@ -89,6 +100,7 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
             }
         }
         contextMenuThreads.clear();
+        activeScanCache.clear();
     }
 
     // -----------------------------------------------------------------------
@@ -119,6 +131,10 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
         }
 
         IHttpRequestResponse stored = callbacks.saveBuffersToTempFiles(baseRequestResponse);
+        URL reqUrl = helpers.analyzeRequest(baseRequestResponse).getUrl();
+        String path = (reqUrl != null && reqUrl.getFile() != null && !reqUrl.getFile().isEmpty())
+                ? reqUrl.getFile()
+                : "/";
         ScanResult placeholder = new ScanResult(
                 false,
                 false,
@@ -127,7 +143,7 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
                 0L,
                 helpers.analyzeResponse(baseRequestResponse.getResponse()).getStatusCode(),
                 "RSC markers present (text/x-component, resolved_model, or RSC headers).",
-                helpers.analyzeRequest(baseRequestResponse).getUrl().getFile(),
+                path,
                 null,
                 false,
                 null
@@ -153,23 +169,78 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
             return Collections.emptyList();
         }
 
-        ScanOptions options = tab.currentOptions();
-        String path = helpers.analyzeRequest(baseRequestResponse).getUrl().getFile();
-        ScanResult result = scanner.scan(baseRequestResponse.getHttpService(), path, options);
-        if (result != null && result.isVulnerable() && result.getRequestResponse() != null) {
-            return Collections.singletonList(
-                    new React2ShellIssue(result.getRequestResponse(), helpers, result));
+        IHttpService service = baseRequestResponse.getHttpService();
+        if (service == null) {
+            return Collections.emptyList();
         }
-        return Collections.emptyList();
+        IRequestInfo reqInfo = helpers.analyzeRequest(baseRequestResponse);
+        URL reqUrl = reqInfo.getUrl();
+        String path = (reqUrl != null && reqUrl.getFile() != null && !reqUrl.getFile().isEmpty())
+                ? reqUrl.getFile()
+                : "/";
+        ScanOptions options = tab.currentOptions();
+        String scanKey = buildActiveScanKey(service, reqInfo.getMethod(), path, options);
+
+        long now = System.currentTimeMillis();
+        final boolean[] shouldScan = {false};
+        activeScanCache.compute(scanKey, (k, existing) -> {
+            if (existing == null) {
+                shouldScan[0] = true;
+                return ActiveScanEntry.inFlightEntry();
+            }
+            if (existing.inFlight) {
+                return existing;
+            }
+            if (now - existing.completedAtMs < ACTIVE_SCAN_DEDUP_TTL_MS) {
+                return existing;
+            }
+            shouldScan[0] = true;
+            return ActiveScanEntry.inFlightEntry();
+        });
+        if (!shouldScan[0]) {
+            return Collections.emptyList();
+        }
+
+        try {
+            ScanResult result = scanner.scan(service, path, options);
+            if (result != null && result.isVulnerable() && !result.isErrored()
+                    && result.getRequestResponse() != null) {
+                return Collections.singletonList(
+                        new React2ShellIssue(result.getRequestResponse(), helpers, result));
+            }
+            return Collections.emptyList();
+        } finally {
+            activeScanCache.put(scanKey, ActiveScanEntry.completedEntry(System.currentTimeMillis()));
+            if (activeScanCache.size() > 256) {
+                long cutoff = System.currentTimeMillis() - ACTIVE_SCAN_DEDUP_TTL_MS;
+                activeScanCache.entrySet().removeIf(
+                        e -> !e.getValue().inFlight && e.getValue().completedAtMs < cutoff);
+            }
+        }
     }
 
     @Override
     public int consolidateDuplicateIssues(IScanIssue existingIssue, IScanIssue newIssue) {
-        if (existingIssue.getIssueName().equals(newIssue.getIssueName())
-                && existingIssue.getUrl().equals(newIssue.getUrl())) {
-            return -1; // drop new
+        if (existingIssue == null || newIssue == null) {
+            return 0;
         }
-        return 0;
+        if (!existingIssue.getIssueName().equals(newIssue.getIssueName())
+                || !React2ShellIssue.sameUrl(existingIssue.getUrl(), newIssue.getUrl())) {
+            return 0;
+        }
+        int existingRank = React2ShellIssue.severityRank(existingIssue.getSeverity());
+        int newRank = React2ShellIssue.severityRank(newIssue.getSeverity());
+        if (newRank > existingRank) {
+            return 1; // keep new higher-severity issue (e.g. active High replaces passive Information)
+        }
+        if (newRank < existingRank) {
+            return -1; // keep existing higher-severity issue
+        }
+        if (React2ShellIssue.isCollaboratorIssue(newIssue)
+                && !React2ShellIssue.isCollaboratorIssue(existingIssue)) {
+            return 0; // preserve Collaborator confirmation alongside redirect finding
+        }
+        return -1; // drop duplicate
     }
 
     // -----------------------------------------------------------------------
@@ -224,15 +295,52 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
 
     private void runContextScan(IHttpRequestResponse message) {
         try {
-            ScanOptions options = tab.currentOptions();
-            String path = helpers.analyzeRequest(message).getUrl().getFile();
-            ScanResult result = scanner.scan(message.getHttpService(), path, options);
-            tab.renderScanResult(result);
-            if (result != null && result.getRequestResponse() != null) {
-                callbacks.addScanIssue(new React2ShellIssue(result.getRequestResponse(), helpers, result));
+            if (message == null || message.getHttpService() == null) {
+                return;
             }
+            ScanOptions options = tab.currentOptions();
+            URL reqUrl = helpers.analyzeRequest(message).getUrl();
+            String path = (reqUrl != null && reqUrl.getFile() != null && !reqUrl.getFile().isEmpty())
+                    ? reqUrl.getFile()
+                    : "/";
+            ScanResult result = scanner.scan(message.getHttpService(), path, options);
+            scanner.reportIssueIfVulnerable(result);
+            tab.renderScanResult(result);
         } catch (Exception e) {
             callbacks.printError("React2Shell context scan failed: " + e.getMessage());
+        }
+    }
+
+    private String buildActiveScanKey(IHttpService service, String method, String path, ScanOptions options) {
+        return service.getProtocol().toLowerCase(Locale.ROOT)
+                + "://" + service.getHost().toLowerCase(Locale.ROOT)
+                + ":" + service.getPort()
+                + "|" + (method == null ? "POST" : method.toUpperCase(Locale.ROOT))
+                + "|" + path
+                + "|" + options.getMode()
+                + "|" + options.isWindowsPayload()
+                + "|" + options.isFollowRedirects()
+                + "|" + options.isUseCollaborator()
+                + "|" + options.getCollaboratorWaitSeconds()
+                + "|" + options.getEffectiveCommand()
+                + "|" + options.getExtraHeaders();
+    }
+
+    private static final class ActiveScanEntry {
+        final boolean inFlight;
+        final long completedAtMs;
+
+        private ActiveScanEntry(boolean inFlight, long completedAtMs) {
+            this.inFlight = inFlight;
+            this.completedAtMs = completedAtMs;
+        }
+
+        static ActiveScanEntry inFlightEntry() {
+            return new ActiveScanEntry(true, 0L);
+        }
+
+        static ActiveScanEntry completedEntry(long completedAtMs) {
+            return new ActiveScanEntry(false, completedAtMs);
         }
     }
 
@@ -264,7 +372,10 @@ public class React2ShellExtension implements IBurpExtender, ITab, IScannerCheck,
             return false;
         }
 
-        String path = info.getUrl().getFile().toLowerCase(Locale.ROOT);
+        URL reqUrl = info.getUrl();
+        String path = (reqUrl != null && reqUrl.getFile() != null)
+                ? reqUrl.getFile().toLowerCase(Locale.ROOT)
+                : "";
         if (path.contains("_next/") || path.contains("__nextjs_")
                 || path.contains("server-action") || path.contains("rsc")) {
             return true;

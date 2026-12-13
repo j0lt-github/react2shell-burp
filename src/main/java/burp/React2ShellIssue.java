@@ -3,6 +3,7 @@ package burp;
 import burp.model.ScanResult;
 
 import java.net.URL;
+import java.util.Locale;
 
 /**
  * Scanner issue representation for React2Shell findings.
@@ -55,7 +56,7 @@ public class React2ShellIssue implements IScanIssue {
         sb.append("<br>Status code: ").append(result.getStatusCode());
         sb.append("<br>Evidence: ")
           .append(result.getEvidence() == null ? "None captured" : htmlEncode(result.getEvidence()));
-        if (result.getCommandUsed() != null) {
+        if (result.getCommandUsed() != null && !result.getCommandUsed().trim().isEmpty()) {
             sb.append("<br>Command (PoC): ").append(htmlEncode(result.getCommandUsed()));
         }
         if (result.isCollaboratorHit()) {
@@ -99,6 +100,78 @@ public class React2ShellIssue implements IScanIssue {
     // -----------------------------------------------------------------------
     // Utility
     // -----------------------------------------------------------------------
+
+    /**
+     * Maps a Burp issue severity string to an ordered rank so higher-severity
+     * findings take precedence over informational ones during consolidation.
+     */
+    public static int severityRank(String severity) {
+        if (severity == null) {
+            return 0;
+        }
+        switch (severity.toLowerCase(Locale.ROOT)) {
+            case "high":
+                return 3;
+            case "medium":
+                return 2;
+            case "low":
+                return 1;
+            default:
+                return 0;
+        }
+    }
+
+    /**
+     * Compares two issue URLs by scheme, host, effective port, and file
+     * without triggering {@link URL#equals(Object)} DNS resolution.
+     */
+    public static boolean sameUrl(URL a, URL b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        String protoA = a.getProtocol() == null ? "" : a.getProtocol().toLowerCase(Locale.ROOT);
+        String protoB = b.getProtocol() == null ? "" : b.getProtocol().toLowerCase(Locale.ROOT);
+        if (!protoA.equals(protoB)) {
+            return false;
+        }
+        String hostA = a.getHost() == null ? "" : a.getHost().toLowerCase(Locale.ROOT);
+        String hostB = b.getHost() == null ? "" : b.getHost().toLowerCase(Locale.ROOT);
+        if (!hostA.equals(hostB)) {
+            return false;
+        }
+        if (effectivePort(a) != effectivePort(b)) {
+            return false;
+        }
+        String fileA = (a.getFile() == null || a.getFile().isEmpty()) ? "/" : a.getFile();
+        String fileB = (b.getFile() == null || b.getFile().isEmpty()) ? "/" : b.getFile();
+        return fileA.equals(fileB);
+    }
+
+    private static int effectivePort(URL url) {
+        int port = url.getPort();
+        if (port != -1) {
+            return port;
+        }
+        return "https".equalsIgnoreCase(url.getProtocol()) ? 443 : 80;
+    }
+
+    /**
+     * Returns {@code true} if the issue represents a Collaborator-confirmed finding.
+     */
+    public static boolean isCollaboratorIssue(IScanIssue issue) {
+        if (issue == null) {
+            return false;
+        }
+        if (issue instanceof React2ShellIssue) {
+            return ((React2ShellIssue) issue).result.isCollaboratorHit();
+        }
+        String detail = issue.getIssueDetail();
+        return detail != null
+                && (detail.contains("Collaborator:") || detail.contains("Collaborator callback"));
+    }
 
     /**
      * HTML-encodes a string so that server-controlled values cannot inject

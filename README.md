@@ -7,8 +7,8 @@ A Burp Suite extension that detects and validates the React2Shell vulnerability 
 ## Features
 - **Safe digest check** (non-exploit): confirms the vulnerable deserialization path by triggering a 500 + digest error — no code execution.
 - **PoC redirect check** (high fidelity): executes a command and captures output via the `X-Action-Redirect` header, providing strong exploitation confirmation.
-- **Burp Collaborator OOB** confirmation in PoC mode with non-blocking 60-second scheduled polling.
-- Unix and Windows payload toggles; custom headers; same-host redirect following.
+- **Burp Collaborator OOB** confirmation in PoC mode with configurable non-blocking scheduled polling (30–120 seconds).
+- Unix and Windows payload toggles; custom headers; same-host and same-port redirect following.
 - Passive fingerprinting for RSC endpoints — findings appear in Target and Scanner panels.
 - Context-menu shortcuts in Proxy history, Target site map, and Scanner results.
 
@@ -16,16 +16,16 @@ A Burp Suite extension that detects and validates the React2Shell vulnerability 
 ```bash
 ./gradlew clean shadowJar
 ```
-Artifact: `build/libs/react2shellburp-0.1.2.jar`
+Artifact: `build/libs/react2shellburp-0.1.3.jar`
 
 ## Install in Burp
-Burp → Extender → Extensions → Add → Type: Java → Select `build/libs/react2shellburp-0.1.2.jar` → Open the **React2Shell** tab.
+Burp → Extender → Extensions → Add → Type: Java → Select `build/libs/react2shellburp-0.1.3.jar` → Open the **React2Shell** tab.
 
 ## Usage
 1. Set target base URL/host and path (or right-click a request → **Load into React2Shell tab**).
 2. Choose mode: **Safe digest** (low impact) or **PoC redirect** (strong confirmation; optional Collaborator OOB).
 3. Optional: add custom headers, enable redirect following, toggle Windows payload.
-4. Click **Run scan**. Findings appear in the activity log and as Burp issues (`React2Shell / CVE-2025-55182`).
+4. Click **Run scan**. Results appear in the activity log and confirmed vulnerabilities are added as Burp issues (`React2Shell / CVE-2025-55182`).
 
 ## Safety
 - Test only on systems you are authorized to assess.

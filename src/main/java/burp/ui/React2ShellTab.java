@@ -12,29 +12,43 @@ import burp.scanner.React2ShellScanner;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import java.awt.*;
+import java.net.URI;
 import java.net.URL;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * UI tab that orchestrates manual scans and renders status.
  */
 public class React2ShellTab extends JPanel {
 
+    private static final Pattern VALID_HOST_PATTERN = Pattern.compile(
+            "^(\\[[0-9A-Fa-f:]+(%[A-Za-z0-9._~-]+)?\\]"
+            + "|[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)*\\.?)$"
+    );
+
     private final IBurpExtenderCallbacks callbacks;
     private final IExtensionHelpers helpers;
     private final React2ShellScanner scanner;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService executor = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "react2shell-manual-scanner");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicInteger activeManualScans = new AtomicInteger(0);
 
     private final JTextField targetField = new JTextField();
     private final JTextField pathField = new JTextField("/");
     private final JRadioButton safeCheckButton = new JRadioButton("Safe digest check");
     private final JRadioButton pocButton = new JRadioButton("PoC redirect check");
     private final JCheckBox windowsPayload = new JCheckBox("Windows payload");
-    private final JCheckBox followRedirects = new JCheckBox("Follow same-host redirects", true);
-    private final JTextField commandField = new JTextField("echo $((41*271))");
+    private final JCheckBox followRedirects = new JCheckBox("Follow same-host/port redirects", true);
+    private final JTextField commandField = new JTextField(ScanOptions.DEFAULT_UNIX_COMMAND);
     private final JCheckBox collaboratorOob = new JCheckBox("Use Burp Collaborator (PoC)");
     private final JSpinner collaboratorWait = new JSpinner(new SpinnerNumberModel(60, 30, 120, 5));
     private final JTextArea headersArea = new JTextArea(4, 20);
@@ -52,6 +66,8 @@ public class React2ShellTab extends JPanel {
         safeCheckButton.addActionListener(e -> updateCommandEnabled());
         pocButton.addActionListener(e -> updateCommandEnabled());
         collaboratorOob.addActionListener(e -> updateCommandEnabled());
+        windowsPayload.addActionListener(e -> syncDefaultCommandForOs());
+        followRedirects.setToolTipText("Follows 3xx redirects only when scheme, host, and port match the target.");
         updateCommandEnabled();
 
         add(buildHeader(), BorderLayout.NORTH);
@@ -80,13 +96,15 @@ public class React2ShellTab extends JPanel {
         URL url = info.getUrl();
         if (url != null) {
             String base = url.getProtocol() + "://" + url.getHost();
-            if ((url.getProtocol().equalsIgnoreCase("http") && url.getPort() != 80) ||
-                (url.getProtocol().equalsIgnoreCase("https") && url.getPort() != 443 && url.getPort() != -1)) {
-                base += ":" + url.getPort();
+            int port = url.getPort();
+            if (port != -1 && ((url.getProtocol().equalsIgnoreCase("http") && port != 80)
+                    || (url.getProtocol().equalsIgnoreCase("https") && port != 443))) {
+                base += ":" + port;
             }
             targetField.setText(base);
-            pathField.setText(url.getFile());
-            appendLog("Loaded target from selection: " + base + url.getFile());
+            String file = (url.getFile() == null || url.getFile().isEmpty()) ? "/" : url.getFile();
+            pathField.setText(file);
+            appendLog("Loaded target from selection: " + base + file);
         }
     }
 
@@ -104,18 +122,24 @@ public class React2ShellTab extends JPanel {
 
         ScanOptions options = currentOptions();
         appendLog("Launching scan against " + renderService(service) + options.getPath() + " (" + options.getMode() + ")");
+        activeManualScans.incrementAndGet();
         setBusy(true);
 
         executor.submit(() -> {
-            // Issue 7a: catch all exceptions so failures surface in the Burp
-            // output tab and the UI is not left permanently in a busy state.
+            // Catch all exceptions so failures surface in the Burp output tab
+            // and the UI is never left permanently in a busy state.
             try {
                 ScanResult result = scanner.scan(service, options.getPath(), options);
-                SwingUtilities.invokeLater(() -> renderResult(result));
+                scanner.reportIssueIfVulnerable(result);
+                SwingUtilities.invokeLater(() -> {
+                    activeManualScans.decrementAndGet();
+                    renderResult(result);
+                });
             } catch (Exception ex) {
                 callbacks.printError("React2Shell manual scan failed: " + ex.getMessage());
                 SwingUtilities.invokeLater(() -> {
-                    setBusy(false);
+                    activeManualScans.decrementAndGet();
+                    setBusy(activeManualScans.get() > 0);
                     appendLog("[error] Scan threw an unexpected exception: " + ex.getMessage());
                 });
             }
@@ -134,9 +158,10 @@ public class React2ShellTab extends JPanel {
     }
 
     private void renderResult(ScanResult result) {
-        setBusy(false);
+        boolean stillBusy = activeManualScans.get() > 0;
+        setBusy(stillBusy);
         if (result == null) {
-            statusLabel.setText("Scan failed");
+            statusLabel.setText(stillBusy ? "Scanning..." : "Scan failed");
             return;
         }
         String prefix;
@@ -149,27 +174,82 @@ public class React2ShellTab extends JPanel {
         }
         StringBuilder sb = new StringBuilder();
         sb.append(prefix).append(result.getMessage())
-          .append(" | status ").append(result.getStatusCode())
+          .append(result.getStatusCode() > 0 ? " | status " + result.getStatusCode() : " | no response")
           .append(" | ").append(result.getDurationMs()).append(" ms");
         if (result.getEvidence() != null) {
             sb.append(" | evidence: ").append(result.getEvidence());
         }
         appendLog(sb.toString());
-        statusLabel.setText(sb.toString());
-        if (result.getRequestResponse() != null) {
-            callbacks.addScanIssue(new burp.React2ShellIssue(result.getRequestResponse(), helpers, result));
-        }
+        statusLabel.setText(stillBusy ? sb.toString() + " (scan running...)" : sb.toString());
     }
 
     private IHttpService buildService(String input) {
+        ParsedTarget parsed = parseTarget(input);
+        if (parsed == null) {
+            return null;
+        }
         try {
-            String normalized = input.startsWith("http") ? input : "https://" + input;
-            URL url = new URL(normalized);
-            boolean https = url.getProtocol().equalsIgnoreCase("https");
-            int port = url.getPort() == -1 ? (https ? 443 : 80) : url.getPort();
-            return helpers.buildHttpService(url.getHost(), port, https);
+            return helpers.buildHttpService(parsed.host, parsed.port, parsed.https);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    public static ParsedTarget parseTarget(String input) {
+        if (input == null) {
+            return null;
+        }
+        String trimmed = input.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        String normalized;
+        if (lower.contains("://")) {
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                return null;
+            }
+            normalized = trimmed;
+        } else {
+            normalized = "https://" + trimmed;
+        }
+        try {
+            URI uri = new URI(normalized).parseServerAuthority();
+            String scheme = uri.getScheme();
+            if (scheme == null
+                    || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return null;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty() || uri.getRawUserInfo() != null) {
+                return null;
+            }
+            if (!VALID_HOST_PATTERN.matcher(host).matches()) {
+                return null;
+            }
+            boolean https = "https".equalsIgnoreCase(scheme);
+            int port = uri.getPort();
+            if (port == -1) {
+                port = https ? 443 : 80;
+            }
+            if (port < 1 || port > 65535) {
+                return null;
+            }
+            return new ParsedTarget(host, port, https);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static final class ParsedTarget {
+        public final String host;
+        public final int port;
+        public final boolean https;
+
+        ParsedTarget(String host, int port, boolean https) {
+            this.host = host;
+            this.port = port;
+            this.https = https;
         }
     }
 
@@ -210,7 +290,7 @@ public class React2ShellTab extends JPanel {
 
         form.add(buildFormRow("Target", targetField, "e.g. https://example.com"));
         form.add(buildFormRow("Path", pathField, "e.g. /"));
-        form.add(buildFormRow("Command", commandField, "Used in PoC redirect check (e.g. echo $((41*271)))"));
+        form.add(buildFormRow("Command", commandField, "Used in PoC redirect check (leave blank for OS default)"));
         form.add(buildModeRow());
         form.add(buildOptionsRow());
         form.add(buildCollaboratorRow());
@@ -347,6 +427,19 @@ public class React2ShellTab extends JPanel {
         boolean standard = (scheme.equalsIgnoreCase("https") && port == 443)
                 || (scheme.equalsIgnoreCase("http") && port == 80);
         return scheme + "://" + host + (standard ? "" : ":" + port);
+    }
+
+    private void syncDefaultCommandForOs() {
+        String current = commandField.getText().trim();
+        if (windowsPayload.isSelected()) {
+            if (current.equals(ScanOptions.DEFAULT_UNIX_COMMAND)) {
+                commandField.setText(ScanOptions.DEFAULT_WINDOWS_COMMAND);
+            }
+        } else {
+            if (current.equals(ScanOptions.DEFAULT_WINDOWS_COMMAND)) {
+                commandField.setText(ScanOptions.DEFAULT_UNIX_COMMAND);
+            }
+        }
     }
 
     private void updateCommandEnabled() {

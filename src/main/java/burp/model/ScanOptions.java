@@ -14,12 +14,15 @@ public class ScanOptions {
         POC_REDIRECT
     }
 
+    public static final String DEFAULT_UNIX_COMMAND = "echo $((41*271))";
+    public static final String DEFAULT_WINDOWS_COMMAND = "powershell -c \"echo 11111\"";
+
     private String path = "/";
     private Mode mode = Mode.SAFE_CHECK;
     private boolean windowsPayload = false;
     private boolean followRedirects = true;
     private Map<String, String> extraHeaders = new LinkedHashMap<>();
-    private String command = "echo $((41*271))";
+    private String command = "";
     private boolean useCollaborator = false;
     private int collaboratorWaitSeconds = 60;
 
@@ -74,11 +77,19 @@ public class ScanOptions {
     }
 
     public void setCommand(String command) {
-        if (command == null || command.trim().isEmpty()) {
-            this.command = "echo $((41*271))";
-        } else {
-            this.command = command.trim();
+        // Preserve empty/blank input so the scanner selects the OS-appropriate default.
+        this.command = command == null ? "" : command.trim();
+    }
+
+    /**
+     * Returns the explicit command if non-empty, otherwise the default command
+     * matching {@link #isWindowsPayload()}.
+     */
+    public String getEffectiveCommand() {
+        if (command != null && !command.trim().isEmpty()) {
+            return command.trim();
         }
+        return windowsPayload ? DEFAULT_WINDOWS_COMMAND : DEFAULT_UNIX_COMMAND;
     }
 
     public boolean isUseCollaborator() {
